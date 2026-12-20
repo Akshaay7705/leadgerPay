@@ -35,6 +35,7 @@ ledgerpay:
   receipt-ttl: PT15M
   idempotency-lease: PT30S
   idempotency:
+    currency-read-enabled: ${LEDGERPAY_IDEMPOTENCY_CURRENCY_READ_ENABLED:true}
     backfill:
       run-on-startup: false
       batch-size: 500

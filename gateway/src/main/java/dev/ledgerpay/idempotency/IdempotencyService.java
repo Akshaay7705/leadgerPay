@@ -84,21 +84,45 @@ public class IdempotencyService {
             return IdempotencyClaim.claimed(ownerToken);
         }
 
-        Optional<StoredKey> existing = jdbc.sql("""
-                        SELECT request_hash, state, owner_token, locked_until, response_status, response_body
-                        FROM idempotency_keys
-                        WHERE endpoint = ? AND idempotency_key = ?
-                        FOR UPDATE
-                        """)
-                .params(endpoint, idempotencyKey)
-                .query((rs, rowNum) -> new StoredKey(
-                        rs.getString("request_hash"),
-                        rs.getString("state"),
-                        rs.getObject("owner_token", UUID.class),
-                        rs.getObject("locked_until", OffsetDateTime.class),
-                        (Integer) rs.getObject("response_status"),
-                        rs.getString("response_body")))
-                .optional();
+        boolean readCurrency = properties.getIdempotency().isCurrencyReadEnabled()
+                && hasCurrencyColumn();
+        Optional<StoredKey> existing;
+        if (readCurrency) {
+            existing = jdbc.sql("""
+                            SELECT request_hash, state, owner_token, locked_until, response_status,
+                                   response_body, currency
+                            FROM idempotency_keys
+                            WHERE endpoint = ? AND idempotency_key = ?
+                            FOR UPDATE
+                            """)
+                    .params(endpoint, idempotencyKey)
+                    .query((rs, rowNum) -> new StoredKey(
+                            rs.getString("request_hash"),
+                            rs.getString("state"),
+                            rs.getObject("owner_token", UUID.class),
+                            rs.getObject("locked_until", OffsetDateTime.class),
+                            (Integer) rs.getObject("response_status"),
+                            rs.getString("response_body"),
+                            rs.getString("currency")))
+                    .optional();
+        } else {
+            existing = jdbc.sql("""
+                            SELECT request_hash, state, owner_token, locked_until, response_status, response_body
+                            FROM idempotency_keys
+                            WHERE endpoint = ? AND idempotency_key = ?
+                            FOR UPDATE
+                            """)
+                    .params(endpoint, idempotencyKey)
+                    .query((rs, rowNum) -> new StoredKey(
+                            rs.getString("request_hash"),
+                            rs.getString("state"),
+                            rs.getObject("owner_token", UUID.class),
+                            rs.getObject("locked_until", OffsetDateTime.class),
+                            (Integer) rs.getObject("response_status"),
+                            rs.getString("response_body"),
+                            null))
+                    .optional();
+        }
 
         if (existing.isEmpty()) {
             throw new ApiException("idempotency_in_progress", HttpStatus.CONFLICT,
@@ -109,6 +133,13 @@ public class IdempotencyService {
         if (!stored.requestHash().equals(requestHash)) {
             throw new ApiException("idempotency_key_conflict", HttpStatus.UNPROCESSABLE_ENTITY,
                     "Idempotency-Key was already used with a different request body");
+        }
+        if (readCurrency
+                && stored.currency() != null
+                && !UNKNOWN_CURRENCY.equals(stored.currency())
+                && !stored.currency().equals(normalizedCurrency)) {
+            throw new ApiException("idempotency_key_conflict", HttpStatus.UNPROCESSABLE_ENTITY,
+                    "Idempotency-Key was already used with a different currency");
         }
         if ("COMPLETED".equals(stored.state())) {
             return IdempotencyClaim.replayed(stored.responseStatus(), stored.responseBody());
@@ -218,6 +249,7 @@ public class IdempotencyService {
             UUID ownerToken,
             OffsetDateTime lockedUntil,
             Integer responseStatus,
-            String responseBody) {
+            String responseBody,
+            String currency) {
     }
 }

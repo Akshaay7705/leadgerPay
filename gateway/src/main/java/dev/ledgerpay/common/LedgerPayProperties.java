@@ -16,6 +16,7 @@ public class LedgerPayProperties {
     private Duration invoiceTtl = Duration.ofMinutes(15);
     private Duration idempotencyLease = Duration.ofSeconds(30);
     private String payUrl = "/v1/payments";
+    private Idempotency idempotency = new Idempotency();
     private List<Resource> resources = new ArrayList<>();
 
     public String getReceiptSecret() {
@@ -58,12 +59,33 @@ public class LedgerPayProperties {
         this.payUrl = payUrl;
     }
 
+    public Idempotency getIdempotency() {
+        return idempotency;
+    }
+
+    public void setIdempotency(Idempotency idempotency) {
+        this.idempotency = idempotency;
+    }
+
     public List<Resource> getResources() {
         return resources;
     }
 
     public void setResources(List<Resource> resources) {
         this.resources = resources;
+    }
+
+    public static class Idempotency {
+
+        private boolean currencyReadEnabled;
+
+        public boolean isCurrencyReadEnabled() {
+            return currencyReadEnabled;
+        }
+
+        public void setCurrencyReadEnabled(boolean currencyReadEnabled) {
+            this.currencyReadEnabled = currencyReadEnabled;
+        }
     }
 
     public static class Resource {
