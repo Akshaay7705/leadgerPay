@@ -34,6 +34,10 @@ ledgerpay:
   invoice-ttl: PT15M
   receipt-ttl: PT15M
   idempotency-lease: PT30S
+  idempotency:
+    backfill:
+      run-on-startup: false
+      batch-size: 500
   pay-url: /v1/payments
   outbox:
     polling-enabled: true
