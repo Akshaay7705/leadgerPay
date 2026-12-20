@@ -1,0 +1,5 @@
+ledgerpay:
+  payment-provider: stripe
+
+stripe:
+  secret-key: ${STRIPE_SECRET_KEY:}

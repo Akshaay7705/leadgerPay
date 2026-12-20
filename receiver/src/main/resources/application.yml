@@ -1,0 +1,21 @@
+spring:
+  application:
+    name: receiver
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/ledgerpay}
+    username: ${DB_USER:ledgerpay}
+    password: ${DB_PASSWORD:ledgerpay}
+  flyway:
+    enabled: true
+    table: receiver_flyway_schema_history
+    baseline-on-migrate: true
+    baseline-version: "0"
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+
+server:
+  port: ${RECEIVER_PORT:8081}
+
+receiver:
+  webhook-secret: ${LEDGERPAY_WEBHOOK_SECRET}
+  timestamp-tolerance: PT5M

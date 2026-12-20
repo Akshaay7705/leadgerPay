@@ -1,0 +1,10 @@
+target/
+.env
+.idea/
+.vscode/
+*.iml
+.DS_Store
+*.log
+logs/
+
+chaos/reports/
