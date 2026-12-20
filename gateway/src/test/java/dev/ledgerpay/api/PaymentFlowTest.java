@@ -295,7 +295,7 @@ class PaymentFlowTest extends PostgresIntegrationTest {
         String key = "in-progress-" + UUID.randomUUID();
         String canonical = objectMapper.writeValueAsString(new WalletRequest("USD"));
         IdempotencyClaim claim = idempotencyService.claim(
-                "POST /v1/wallets", key, IdempotencyService.requestHash(canonical));
+                "POST /v1/wallets", key, IdempotencyService.requestHash(canonical), "USD");
         try {
             mockMvc.perform(post("/v1/wallets")
                             .header("Idempotency-Key", key)

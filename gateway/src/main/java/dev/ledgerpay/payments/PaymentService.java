@@ -71,8 +71,10 @@ public class PaymentService {
         UUID invoiceId = parseUuid(request.invoiceId(), "invoice_id");
         UUID walletId = parseUuid(request.walletId(), "wallet_id");
         String canonicalRequest = writeJson(new PaymentRequest(invoiceId.toString(), walletId.toString()));
+        String currency = findInvoiceCurrency(invoiceId).orElse(IdempotencyService.UNKNOWN_CURRENCY);
         IdempotencyClaim claim = idempotencyService.claim(
-                PAY_ENDPOINT, idempotencyKey, IdempotencyService.requestHash(canonicalRequest));
+                PAY_ENDPOINT, idempotencyKey,
+                IdempotencyService.requestHash(canonicalRequest), currency);
 
         if (claim.replayed()) {
             return new JsonResponse(claim.responseStatus(), claim.responseBody());
@@ -175,6 +177,13 @@ public class PaymentService {
             throw new ApiException("insufficient_funds", HttpStatus.CONFLICT,
                     "Wallet has insufficient funds for this payment");
         }
+    }
+
+    private Optional<String> findInvoiceCurrency(UUID invoiceId) {
+        return jdbc.sql("SELECT currency FROM invoices WHERE id = ?")
+                .param(invoiceId)
+                .query(String.class)
+                .optional();
     }
 
     private Optional<WalletRow> findWallet(UUID walletId) {

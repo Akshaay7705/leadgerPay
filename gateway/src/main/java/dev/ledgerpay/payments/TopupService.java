@@ -70,7 +70,8 @@ public class TopupService {
         String canonicalRequest = writeJson(new TopupCanonicalRequest(
                 walletId.toString(), amountMinor, currency));
         IdempotencyClaim claim = idempotencyService.claim(
-                TOPUP_ENDPOINT, idempotencyKey, IdempotencyService.requestHash(canonicalRequest));
+                TOPUP_ENDPOINT, idempotencyKey,
+                IdempotencyService.requestHash(canonicalRequest), currency);
         if (claim.replayed()) {
             return new JsonResponse(claim.responseStatus(), claim.responseBody());
         }

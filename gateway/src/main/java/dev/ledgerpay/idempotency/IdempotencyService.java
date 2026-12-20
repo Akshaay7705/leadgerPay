@@ -21,8 +21,15 @@ import java.util.UUID;
 @Service
 public class IdempotencyService {
 
+    /**
+     * ISO 4217 "no currency" sentinel used for endpoints whose request has no currency
+     * (for example webhook endpoint registration) and for legacy rows that cannot be derived.
+     */
+    public static final String UNKNOWN_CURRENCY = "XXX";
+
     private final JdbcClient jdbc;
     private final LedgerPayProperties properties;
+    private volatile Boolean currencyColumnPresent;
 
     public IdempotencyService(JdbcClient jdbc, LedgerPayProperties properties) {
         this.jdbc = jdbc;
@@ -30,7 +37,8 @@ public class IdempotencyService {
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public IdempotencyClaim claim(String endpoint, String idempotencyKey, String requestHash) {
+    public IdempotencyClaim claim(String endpoint, String idempotencyKey, String requestHash,
+                                  String currency) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             throw new ApiException("idempotency_key_required", HttpStatus.BAD_REQUEST,
                     "Idempotency-Key header is required");
@@ -40,17 +48,37 @@ public class IdempotencyService {
         Instant now = Instant.now();
         OffsetDateTime lockedUntil = OffsetDateTime.ofInstant(
                 now.plus(properties.getIdempotencyLease()), ZoneOffset.UTC);
+        String normalizedCurrency = normalizeCurrency(currency);
 
-        Optional<UUID> inserted = jdbc.sql("""
-                        INSERT INTO idempotency_keys
-                            (endpoint, idempotency_key, request_hash, state, owner_token, locked_until)
-                        VALUES (?, ?, ?, 'IN_PROGRESS', ?, ?)
-                        ON CONFLICT (endpoint, idempotency_key) DO NOTHING
-                        RETURNING owner_token
-                        """)
-                .params(endpoint, idempotencyKey, requestHash, ownerToken, lockedUntil)
-                .query(UUID.class)
-                .optional();
+        // During the expand phase the application can run against the old schema (no currency
+        // column) as well as the expanded schema. Column detection keeps rolling deploys safe;
+        // the read flag is added separately in the read-switch step.
+        Optional<UUID> inserted;
+        if (hasCurrencyColumn()) {
+            inserted = jdbc.sql("""
+                            INSERT INTO idempotency_keys
+                                (endpoint, idempotency_key, request_hash, state, owner_token,
+                                 locked_until, currency)
+                            VALUES (?, ?, ?, 'IN_PROGRESS', ?, ?, ?)
+                            ON CONFLICT (endpoint, idempotency_key) DO NOTHING
+                            RETURNING owner_token
+                            """)
+                    .params(endpoint, idempotencyKey, requestHash, ownerToken, lockedUntil,
+                            normalizedCurrency)
+                    .query(UUID.class)
+                    .optional();
+        } else {
+            inserted = jdbc.sql("""
+                            INSERT INTO idempotency_keys
+                                (endpoint, idempotency_key, request_hash, state, owner_token, locked_until)
+                            VALUES (?, ?, ?, 'IN_PROGRESS', ?, ?)
+                            ON CONFLICT (endpoint, idempotency_key) DO NOTHING
+                            RETURNING owner_token
+                            """)
+                    .params(endpoint, idempotencyKey, requestHash, ownerToken, lockedUntil)
+                    .query(UUID.class)
+                    .optional();
+        }
 
         if (inserted.isPresent()) {
             return IdempotencyClaim.claimed(ownerToken);
@@ -90,14 +118,54 @@ public class IdempotencyService {
                     "Idempotency key is in progress; retry the request");
         }
 
-        jdbc.sql("""
-                        UPDATE idempotency_keys
-                        SET owner_token = ?, locked_until = ?
-                        WHERE endpoint = ? AND idempotency_key = ?
-                        """)
-                .params(ownerToken, lockedUntil, endpoint, idempotencyKey)
-                .update();
+        if (hasCurrencyColumn()) {
+            jdbc.sql("""
+                            UPDATE idempotency_keys
+                            SET owner_token = ?,
+                                locked_until = ?,
+                                currency = CASE WHEN currency IS NULL THEN ? ELSE currency END
+                            WHERE endpoint = ? AND idempotency_key = ?
+                            """)
+                    .params(ownerToken, lockedUntil, normalizedCurrency, endpoint, idempotencyKey)
+                    .update();
+        } else {
+            jdbc.sql("""
+                            UPDATE idempotency_keys
+                            SET owner_token = ?, locked_until = ?
+                            WHERE endpoint = ? AND idempotency_key = ?
+                            """)
+                    .params(ownerToken, lockedUntil, endpoint, idempotencyKey)
+                    .update();
+        }
         return IdempotencyClaim.claimed(ownerToken);
+    }
+
+    /**
+     * The expand migration adds the nullable currency column; older schemas do not have it.
+     * Cache the answer after the first check so hot paths do not query metadata every time.
+     */
+    private boolean hasCurrencyColumn() {
+        Boolean present = currencyColumnPresent;
+        if (present == null) {
+            present = jdbc.sql("""
+                            SELECT count(*)
+                            FROM information_schema.columns
+                            WHERE table_schema = current_schema()
+                              AND table_name = 'idempotency_keys'
+                              AND column_name = 'currency'
+                            """)
+                    .query(Long.class)
+                    .single() > 0;
+            currencyColumnPresent = present;
+        }
+        return present;
+    }
+
+    private static String normalizeCurrency(String currency) {
+        if (currency == null || currency.isBlank()) {
+            return UNKNOWN_CURRENCY;
+        }
+        return currency;
     }
 
     @Transactional(propagation = Propagation.MANDATORY)

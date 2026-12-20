@@ -45,7 +45,8 @@ public class WebhookEndpointService {
         String canonicalRequest = writeJson(new WebhookEndpointRequest(url));
         IdempotencyClaim claim = idempotencyService.claim(
                 CREATE_ENDPOINT_ENDPOINT, idempotencyKey,
-                IdempotencyService.requestHash(canonicalRequest));
+                IdempotencyService.requestHash(canonicalRequest),
+                IdempotencyService.UNKNOWN_CURRENCY);
         if (claim.replayed()) {
             return new JsonResponse(claim.responseStatus(), claim.responseBody());
         }

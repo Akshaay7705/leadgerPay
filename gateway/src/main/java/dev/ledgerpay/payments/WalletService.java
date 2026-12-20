@@ -42,7 +42,8 @@ public class WalletService {
         String currency = normalizeCurrency(request);
         String canonicalRequest = writeJson(new WalletRequest(currency));
         IdempotencyClaim claim = idempotencyService.claim(
-                CREATE_WALLET_ENDPOINT, idempotencyKey, IdempotencyService.requestHash(canonicalRequest));
+                CREATE_WALLET_ENDPOINT, idempotencyKey,
+                IdempotencyService.requestHash(canonicalRequest), currency);
 
         if (claim.replayed()) {
             return new JsonResponse(claim.responseStatus(), claim.responseBody());
