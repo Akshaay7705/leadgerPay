@@ -46,8 +46,8 @@ public class IdempotencyCurrencyBackfill {
         long updated = 0;
         long unknown = 0;
         while (true) {
-            BatchResult batch = transactionTemplate.execute(status -> backfillBatch(batchSize));
-            if (batch == null || batch.scanned() == 0) {
+            BatchResult batch = runBatch(batchSize);
+            if (batch.scanned() == 0) {
                 break;
             }
             batches++;
@@ -58,6 +58,18 @@ public class IdempotencyCurrencyBackfill {
             }
         }
         return new BackfillResult(batches, updated, unknown, countUnbackfilled());
+    }
+
+    /**
+     * Runs one committed batch. Exposed so an operator or test can resume after a crash;
+     * subsequent calls pick up the remaining NULL rows.
+     */
+    public BatchResult runBatch(int batchSize) {
+        if (batchSize <= 0) {
+            throw new IllegalArgumentException("batchSize must be positive");
+        }
+        BatchResult result = transactionTemplate.execute(status -> backfillBatch(batchSize));
+        return result == null ? new BatchResult(0, 0, 0) : result;
     }
 
     /**
@@ -141,7 +153,7 @@ public class IdempotencyCurrencyBackfill {
         }
     }
 
-    private record BatchResult(long scanned, long updated, long unknown) {
+    public record BatchResult(long scanned, long updated, long unknown) {
     }
 
     private record LegacyRow(String endpoint, String idempotencyKey, String responseBody) {
