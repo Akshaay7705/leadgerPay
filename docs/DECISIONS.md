@@ -240,13 +240,15 @@ ledger business key and the row lock make repeated recovery safe: the credit hap
 Phase 4 does not run the reconciliation loop yet, but it includes `recoverCharge` and tests the
 recovery path with the fake provider's timeout-after-success failure.
 
-### Fake provider is deterministic and injects failures for tests
+### Fake provider is deterministic, durable, and injects failures for tests
 
-`FakePaymentProvider` derives the charge id from the idempotency key, stores charges in memory by
-that key, and returns the same charge on retries. It can inject `DECLINE`, `TIMEOUT_AFTER_SUCCESS`
-(record the successful charge, then throw a timeout), and a delay before charging. `listCharges`
-filters the in-memory charges by creation time. The provider is a singleton Spring bean, so
-integration tests call `reset()` before each test to clear state.
+`FakePaymentProvider` derives the charge id from the idempotency key, stores charges in the
+`fake_provider_charges` PostgreSQL table (added in `V8__fake_provider_charges.sql`) by that key, and
+returns the same charge on retries. It can inject `DECLINE`, `TIMEOUT_AFTER_SUCCESS` (record the
+successful charge, then throw a timeout), and a delay before charging. `listCharges` filters stored
+charges by creation time. Persisting fake charges means reconciliation still sees them after a
+gateway restart or container kill, which is required for the chaos run and for recovery tests.
+Integration tests call `reset()` before each test to clear the table.
 
 ### The idempotency key is passed to the provider as well
 
@@ -430,3 +432,106 @@ false`). When enabled it runs every `ledgerpay.reconciliation.interval-ms` (defa
 `[now - lookback, now]` where `lookback` defaults to `PT1H`. Repair is off unless
 `ledgerpay.reconciliation.repair-on-schedule` is true. Scheduled runs call the same
 `ReconciliationService.run`, so they also store a report row on every run.
+
+
+## Phase 7: proof tests and chaos
+
+### Property-based coverage uses jqwik with Spring
+
+`jqwik` does not inject Spring beans into property test classes on its own, so the Phase 7 property
+test uses `@JqwikSpringSupport` from `jqwik-spring`. `ProofPropertyTest` generates random sequences
+of wallet creation, top-ups, payments, duplicate requests, and retries, then checks the per-key
+response consistency, at-most-one-effect rules, idempotency-key cleanup, and invariants after each
+sequence.
+
+### Proof tests get a fresh database
+
+`AdminInvariantsTest` and the Phase 7 proof tests extend `ProofIntegrationTest`, which starts its
+own PostgreSQL container instead of sharing the general test database. Global checks such as
+`money_conserved` compare all wallets and completed top-ups; other tests deliberately insert raw
+ledger rows (for example to test database triggers), which would otherwise pollute that global
+check. `ProofConcurrencyTest` runs 200 threads over shared wallets with random payments, top-ups,
+and duplicate keys, then checks the same invariants.
+
+### `money_conserved`
+
+`InvariantService` now reports five checks, including `money_conserved`: for each currency, the sum
+of wallet balances plus revenue equals the sum of completed top-ups. This catches lost or invented
+money even when per-transaction balance checks pass. It is exposed by `/admin/invariants` and is
+also checked by the chaos `InvariantChecker`.
+
+### Chaos runs in an isolated Compose project
+
+`chaos/run.sh` uses Compose project `ledgerpay-chaos` with ports `15432` (Postgres), `19092`
+(Kafka), and `18080` (gateway), and removes the project and its volume on exit, so it does not
+collide with a normal local stack on `5432/9092/8080`. The gateway runs with the fake provider and
+a short idempotency lease so in-progress claims from killed processes can be retried within the
+run.
+
+The fault deck is shuffled blocks of `gateway, gateway, kafka, postgres`. Load only needs Postgres
+and the gateway, so after killing Kafka the script starts the container and continues scheduling
+faults without blocking on Kafka's health; the post-load restore waits for Kafka to be healthy
+before running reconciliation. `LoadGenerator` paces payments and schedules duplicate/retry
+requests so retries overlap kills. See `docs/CHAOS.md`.
+
+### `V8` persists fake provider charges
+
+Phase 7 added `V8__fake_provider_charges.sql`. Without it, a gateway container kill would erase
+in-memory fake charges while top-ups/ledger rows persisted, causing reconciliation to report false
+`MISSING_AT_PROVIDER` items. The fake provider is still the default and still needs no network.
+
+## Phase 8: expand/contract migration
+
+### Target choice: `idempotency_keys.currency`
+
+We chose adding a mandatory `currency` column to `idempotency_keys` over renaming
+`ledger_entries.amount_minor` to `amount_cents_v2`. The ledger is append-only: `V2` installs
+triggers that reject `UPDATE` on `ledger_entries`, and a batched backfill for a rename would need
+to update every existing row. Allowing updates during a migration would violate hard rule 3. The
+idempotency table has no append-only requirement, and the new column is a useful scope attribute
+for the existing idempotency handling.
+
+### Currency scope and the `XXX` sentinel
+
+The column records the currency of the operation that created the key (wallet/top-up currency,
+invoice currency for payments). The primary key remains `(endpoint, idempotency_key)`: currency is
+not a new key partition, because reusing the same key with a different body/currency must still be
+a `422 idempotency_key_conflict`, not a new side effect. `POST /v1/webhook-endpoints` has no
+currency, and some legacy rows cannot be derived, so those use the ISO 4217 `XXX` ("no currency")
+sentinel. On the read path, `NULL` and `XXX` are treated as unknown and do not block replay.
+
+### Rolling-deploy compatibility is explicit in code
+
+`IdempotencyService` checks `information_schema` once for the presence of the `currency` column.
+If it is missing (the pre-expand schema), writes omit it and reads use the old query. If it exists,
+writes include it, and reads include it only when
+`ledgerpay.idempotency.currency-read-enabled` is true. This makes old/new schema combinations safe
+during a rolling deploy and avoids requiring a coordinated restart. Column detection is cached in
+a volatile field after the first check.
+
+### Backfill is a Java job, committed per batch
+
+`IdempotencyCurrencyBackfill` derives currencies from the stored response JSON (`currency`, or the
+invoice lookup for `invoice_id` in payment responses) and assigns `XXX` when no currency can be
+derived. It selects `WHERE currency IS NULL` ordered by the primary key and commits each batch in
+its own transaction through `TransactionTemplate`. Re-running after a crash continues with the
+remaining `NULL` rows; re-running after completion updates nothing. Each update has
+`AND currency IS NULL`, so concurrent runs or retries cannot overwrite an already-backfilled value.
+The opt-in `IdempotencyCurrencyBackfillRunner` logs the result and fails startup if any `NULL` rows
+remain. Verification is `SELECT count(*) FROM idempotency_keys WHERE currency IS NULL`, which must return
+zero.
+
+### Contract refuses to run on incomplete data
+
+`V10__idempotency_currency_contract.sql` checks for `NULL` currencies before `SET NOT NULL` and
+raises an explicit exception mentioning the backfill job. Flyway wraps the migration in a
+transaction, so a failed contract leaves the schema at `V9`. The compatibility test also verifies
+that the migration fails before backfill and succeeds after.
+
+### Compatibility tests run app code against schemas N-1 and N+1
+
+`IdempotencyCurrencyMigrationTest` uses a dedicated PostgreSQL Testcontainer, resets the schema
+between cases, migrates with Flyway to target `V8`, `V9`, or `V10`, and constructs the application
+services directly. It covers the expand write path against `V8` and `V10`, the read switch against
+`V9` and `V10` (including flag off and null legacy rows), the backfill across a simulated restart,
+and the contract refusal/success transition. See `docs/MIGRATION.md` for deploy and rollback steps.

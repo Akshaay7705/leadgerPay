@@ -8,3 +8,5 @@ target/
 logs/
 
 chaos/reports/
+
+.jqwik-database
