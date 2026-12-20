@@ -6,9 +6,13 @@ import dev.ledgerpay.outbox.OutboxPublisher;
 import dev.ledgerpay.provider.FakePaymentProvider;
 import dev.ledgerpay.support.PostgresIntegrationTest;
 import dev.ledgerpay.support.StubHttpServer;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,6 +35,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -65,11 +71,44 @@ class WebhookDeliveryTest extends PostgresIntegrationTest {
     String bootstrapServers;
 
     @BeforeEach
-    void cleanWebhookTablesAndProvider() {
+    void cleanWebhookTablesAndProvider() throws Exception {
+        resetEventsTopic();
         fakePaymentProvider.reset();
         jdbc.sql("DELETE FROM webhook_delivery_attempts").update();
         jdbc.sql("DELETE FROM webhook_deliveries").update();
         jdbc.sql("DELETE FROM webhook_endpoints").update();
+    }
+
+    /**
+     * The listener starts with auto.offset.reset=earliest. Recreating the topic before each test
+     * keeps events published by other tests from being replayed and guarantees the listener sees
+     * the event produced by the test even if it joins the topic after the event is produced.
+     */
+    private void resetEventsTopic() throws Exception {
+        Properties properties = new Properties();
+        properties.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        try (AdminClient admin = AdminClient.create(properties)) {
+            try {
+                admin.deleteTopics(List.of(OutboxPublisher.EVENTS_TOPIC))
+                        .all().get(10, TimeUnit.SECONDS);
+            } catch (ExecutionException ignored) {
+                // Topic does not exist yet.
+            }
+            long deadline = System.currentTimeMillis() + 10_000;
+            while (System.currentTimeMillis() < deadline
+                    && admin.listTopics().names().get(10, TimeUnit.SECONDS)
+                    .contains(OutboxPublisher.EVENTS_TOPIC)) {
+                Thread.sleep(50);
+            }
+            try {
+                admin.createTopics(List.of(new NewTopic(OutboxPublisher.EVENTS_TOPIC, 1, (short) 1)))
+                        .all().get(10, TimeUnit.SECONDS);
+            } catch (ExecutionException exception) {
+                if (!(exception.getCause() instanceof TopicExistsException)) {
+                    throw exception;
+                }
+            }
+        }
     }
 
     @Test

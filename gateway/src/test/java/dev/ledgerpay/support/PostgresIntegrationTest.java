@@ -14,7 +14,8 @@ import org.testcontainers.kafka.KafkaContainer;
         "ledgerpay.webhooks.scheduling-enabled=false",
         "ledgerpay.webhooks.max-attempts=3",
         "ledgerpay.webhooks.base-backoff-ms=10",
-        "spring.kafka.listener.auto-startup=false"
+        "spring.kafka.listener.auto-startup=false",
+        "spring.kafka.consumer.auto-offset-reset=earliest"
 })
 @AutoConfigureMockMvc
 public abstract class PostgresIntegrationTest {
